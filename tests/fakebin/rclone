@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Fake rclone for the offline tests: logs each call (args + crypt env) to $FAKE_RCLONE_LOG;
+'remote' files live under $FAKE_RCLONE_DIR."""
+import json, os, sys
+args = sys.argv[1:]
+if args[:1] == ["obscure"]:
+    print("obs(" + sys.stdin.read() + ")"); sys.exit(0)
+env = {k: v for k, v in os.environ.items() if k.startswith("RCLONE_CONFIG_BACKUP_")}
+with open(os.environ["FAKE_RCLONE_LOG"], "a") as f:
+    f.write(json.dumps({"args": args, "env": env}) + "\n")
+root = os.environ["FAKE_RCLONE_DIR"]
+def local(p):
+    return os.path.join(root, p.split(":", 1)[1]) if p.startswith("backup:") else p
+cmd = args[0]
+if cmd == "copyto":
+    src, dst = local(args[1]), local(args[2])
+    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+    open(dst, "w").write(open(src).read())
+elif cmd == "lsf":
+    d = local(args[1])
+    for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if "--exclude" in args and n == args[args.index("--exclude") + 1]:
+            continue
+        if os.path.isdir(os.path.join(d, n)):
+            if "--files-only" not in args:
+                print(n + "/")
+        else:
+            print(n)
+elif cmd == "mkdir":
+    os.makedirs(local(args[1]), exist_ok=True)
+elif cmd == "rcat":
+    open(local(args[1]), "w").write(sys.stdin.read())
+elif cmd == "cat":
+    sys.stdout.write(open(local(args[1])).read())
+elif cmd == "deletefile":
+    os.remove(local(args[1]))
+elif cmd == "sleep":
+    import time; time.sleep(5)
+else:
+    sys.exit(f"fake rclone: unsupported {args}")

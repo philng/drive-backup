@@ -1,0 +1,10 @@
+{
+  "marker": "drive-backup",
+  "notes": [
+    {
+      "name": "drive-backup recovery keys",
+      "text": "Encryption keys for drive-backup (rclone crypt password and salt), copied from Bitwarden Secrets Manager. Every host's backups on Google Drive are encrypted with them. If the Secrets Manager project is lost, recreate DRIVE_BACKUP_PASSWORD and DRIVE_BACKUP_SALT there with these values, then run drive-backup signin (README, Recovery).",
+      "keys": ["DRIVE_BACKUP_PASSWORD", "DRIVE_BACKUP_SALT"]
+    }
+  ]
+}

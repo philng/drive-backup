@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""drive-backup: encrypted backups to your own Google Drive, through rclone.
+
+    drive-backup check [--max-age DAYS]     sign-in, folder and an encrypted round trip
+    drive-backup put FILE [NAME]            upload FILE (as NAME) into the backup folder
+    drive-backup get NAME FILE              download and decrypt NAME into FILE
+    drive-backup ls [PATH] [--dirs]         list what's in the folder (or PATH inside it)
+    drive-backup cp NAME NEWNAME            copy on Drive's side (nothing downloaded)
+    drive-backup rm NAME                    delete one file from the folder
+    drive-backup move-from OLD_FOLDER       move backups from an old Drive folder, on Drive's side
+    drive-backup setup                      create what's missing: keys, Drive sign-in (browser)
+    drive-backup signin                     sign in to Drive again (expired or revoked sign-in)
+    drive-backup client                     use your own Google OAuth client, then sign in again
+    drive-backup adopt --from P [...]       copy an existing Drive sign-in and keys from project P
+    drive-backup rclone ARG...              run rclone with the remote set up (as "backup:")
+
+Contents are encrypted on this machine (rclone crypt) before upload. File
+names stay readable (NAME.bin on Drive), so you can tell backups apart there.
+The Google sign-in has the drive.file scope: it only sees files it created.
+
+Settings (environment):
+  DRIVE_BACKUP_FOLDER    Drive folder for this host's backups, e.g. Backups/<host> (required)
+  DRIVE_BACKUP_PROJECT   Bitwarden Secrets Manager project with the keys (default: drive-backup)
+  DRIVE_BACKUP_TIMEOUT   seconds before one upload/download is stopped (default: 300)
+
+Secrets (in that project, read through bws-kit; nothing is stored on disk):
+  DRIVE_BACKUP_PASSWORD, DRIVE_BACKUP_SALT   encryption keys; losing them = backups unreadable
+  RCLONE_CONFIG_GDRIVE_TOKEN                 the Google Drive sign-in
+  RCLONE_CONFIG_GDRIVE_CLIENT_ID, _SECRET    optional: your own Google OAuth client
+"""
+import argparse
+import base64
+import getpass
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+VERSION = "0.1.0"
+HERE = os.path.dirname(os.path.realpath(__file__))
+REMOTE = "backup"  # the crypt remote's name inside rclone
+DRIVE = "GDRIVE"   # the plain Drive remote under it
+PW, SALT = "DRIVE_BACKUP_PASSWORD", "DRIVE_BACKUP_SALT"
+TOKEN, CID, CSECRET = (f"RCLONE_CONFIG_{DRIVE}_{k}" for k in ("TOKEN", "CLIENT_ID", "CLIENT_SECRET"))
+SECRET_KEYS = (PW, SALT, TOKEN, CID, CSECRET)
+PROBE = ".backup-check"
+RCLONE_DEFAULTS = {
+    # Never prompt, give up on a stalled connection instead of waiting, keep
+    # retries short, and print a progress line every 15s on long transfers.
+    "RCLONE_ASK_PASSWORD": "false",
+    "RCLONE_CONTIMEOUT": "15s",
+    "RCLONE_TIMEOUT": "60s",
+    "RCLONE_RETRIES": "2",
+    "RCLONE_LOW_LEVEL_RETRIES": "3",
+    "RCLONE_STATS": "15s",
+    "RCLONE_STATS_ONE_LINE": "true",
+    "RCLONE_STATS_LOG_LEVEL": "NOTICE",
+}
+NOTES = {
+    PW: "drive-backup encryption password (rclone crypt). Losing it = backups unreadable.",
+    SALT: "drive-backup encryption salt (rclone crypt). Losing it = backups unreadable.",
+    TOKEN: "drive-backup Google Drive sign-in (rclone token, scope drive.file)",
+    CID: "Your own Google OAuth client ID (drive-backup)",
+    CSECRET: "Your own Google OAuth client secret (drive-backup)",
+}
+
+
+def die(msg, code=1):
+    print(f"drive-backup: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def need(tool, hint):
+    if not shutil.which(tool):
+        die(f"{tool} not found: {hint}")
+
+
+def project():
+    return os.environ.get("DRIVE_BACKUP_PROJECT") or "drive-backup"
+
+
+def folder():
+    f = os.environ.get("DRIVE_BACKUP_FOLDER", "").strip("/")
+    if not f:
+        die("set DRIVE_BACKUP_FOLDER to this host's Drive folder, e.g. Backups/<host>")
+    return f
+
+
+def timeout():
+    return int(os.environ.get("DRIVE_BACKUP_TIMEOUT") or 300)
+
+
+def cache_dir():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "drive-backup")
+
+
+# ------------------------------------------------------------------ secrets
+
+def with_secrets(argv):
+    """Re-run this command under `bws-kit run` unless the keys are already in the environment."""
+    if os.environ.get(PW) and os.environ.get(TOKEN):
+        return
+    if os.environ.get("DRIVE_BACKUP_IN_RUN"):
+        missing = [k for k in (PW, SALT, TOKEN) if not os.environ.get(k)]
+        die(f"missing from Bitwarden project {project()!r}: {', '.join(missing)}. "
+            "On your own computer, run `drive-backup setup` (or `adopt`).")
+    need("bws-kit", "install it (https://github.com/philng/bws-kit#install)")
+    os.environ["DRIVE_BACKUP_IN_RUN"] = "1"
+    cmd = ["bws-kit", "run", "-p", project(), "--", sys.executable, os.path.realpath(__file__), *argv]
+    os.execvp(cmd[0], cmd)
+
+
+def obscure(value):
+    r = subprocess.run(["rclone", "obscure", "-"], input=value, capture_output=True, text=True)
+    if r.returncode:
+        die(f"rclone obscure failed: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def rclone_env(env=None):
+    """The environment that defines the remotes: gdrive (Drive) and backup (crypt over it)."""
+    env = dict(os.environ if env is None else env)
+    for k, v in RCLONE_DEFAULTS.items():
+        env.setdefault(k, v)
+    env.update({
+        f"RCLONE_CONFIG_{DRIVE}_TYPE": "drive",
+        f"RCLONE_CONFIG_{DRIVE}_SCOPE": "drive.file",
+        f"RCLONE_CONFIG_{REMOTE.upper()}_TYPE": "crypt",
+        f"RCLONE_CONFIG_{REMOTE.upper()}_REMOTE": f"gdrive:{folder()}",
+        # Readable file names on Drive (<name>.bin); contents stay encrypted.
+        f"RCLONE_CONFIG_{REMOTE.upper()}_FILENAME_ENCRYPTION": "off",
+    })
+    if env.get(PW) and env.get(SALT):
+        env[f"RCLONE_CONFIG_{REMOTE.upper()}_PASSWORD"] = obscure(env[PW])
+        env[f"RCLONE_CONFIG_{REMOTE.upper()}_PASSWORD2"] = obscure(env[SALT])
+    return env
+
+
+def rclone(*args, env=None, capture=False, limit=None, stdin=None):
+    """Run rclone with the remotes set up; stop it after `limit` seconds. Returns CompletedProcess."""
+    need("rclone", "install it (drive-backup's install.sh, or mise)")
+    limit = limit or timeout()
+    try:
+        return subprocess.run(["rclone", *args], env=env or ENV, input=stdin,
+                              stdin=None if stdin is not None else subprocess.DEVNULL,
+                              capture_output=capture, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        print(f"TIMEOUT: rclone took over {limit}s and was stopped (DRIVE_BACKUP_TIMEOUT).", file=sys.stderr)
+        return subprocess.CompletedProcess(args, 124, "", "")
+
+
+ENV = None
+
+
+def ready(argv):
+    global ENV
+    with_secrets(argv)
+    ENV = rclone_env()
+
+
+def remote(path=""):
+    return f"{REMOTE}:{path.lstrip('/')}"
+
+
+def check_name(name):
+    if not name or name.startswith("/") or ".." in name.split("/"):
+        die(f"bad name {name!r}: a path inside the backup folder, without ..")
+    return name
+
+
+# ------------------------------------------------------------------ commands
+
+def cmd_put(a):
+    ready(a.argv)
+    if not os.path.isfile(a.file):
+        die(f"{a.file}: not a file")
+    name = check_name(a.name or os.path.basename(a.file))
+    r = rclone("copyto", a.file, remote(name))
+    if r.returncode:
+        die(f"upload of {name} failed (rclone exit {r.returncode}); diagnose: drive-backup check", r.returncode)
+    print(f"uploaded {name} (encrypted) to {folder()}")
+
+
+def cmd_get(a):
+    ready(a.argv)
+    r = rclone("copyto", remote(check_name(a.name)), a.file)
+    if r.returncode:
+        die(f"download of {a.name} failed (rclone exit {r.returncode})", r.returncode)
+
+
+def cmd_ls(a):
+    ready(a.argv)
+    args = ["lsf", remote(a.path or ""), "--max-depth", "1", "--exclude", PROBE]
+    if not a.dirs:
+        args.append("--files-only")
+    r = rclone(*args, capture=True)
+    if r.returncode:
+        sys.stderr.write(r.stderr)
+        die("couldn't list the backups (diagnose: drive-backup check)", r.returncode)
+    sys.stdout.write(r.stdout)
+
+
+def cmd_cp(a):
+    ready(a.argv)
+    r = rclone("copyto", remote(check_name(a.src)), remote(check_name(a.dst)))
+    if r.returncode:
+        die(f"copy failed (rclone exit {r.returncode})", r.returncode)
+
+
+def cmd_rm(a):
+    ready(a.argv)
+    r = rclone("deletefile", remote(check_name(a.name)))
+    if r.returncode:
+        die(f"delete failed (rclone exit {r.returncode})", r.returncode)
+    print(f"deleted {a.name}")
+
+
+def cmd_move_from(a):
+    ready(a.argv)
+    old, new = f"gdrive:{a.old.strip('/')}", f"gdrive:{folder()}"
+    if old == new:
+        print(f"Backups are in {new} (nothing to move).")
+        return
+    if rclone("lsf", "--max-depth", "1", old, capture=True).returncode:
+        print(f"No backups at {old} (nothing to move).")
+        return
+    print(f"Moving backups: {old} -> {new}")
+    # Server-side: nothing is downloaded or decrypted. No time limit: it can be big.
+    r = rclone("move", old, new, "--delete-empty-src-dirs", limit=24 * 3600)
+    if r.returncode:
+        die("move stopped. Each file is in the old or the new folder; rerun to finish.", r.returncode)
+    rclone("rmdir", old, capture=True)
+    print("  moved")
+
+
+def check_marker():
+    h = hashlib.sha256(f"{project()}\0{folder()}".encode()).hexdigest()[:16]
+    return os.path.join(cache_dir(), f"check-{h}.ok")
+
+
+def cmd_check(a):
+    marker = check_marker()
+    if a.max_age is not None:
+        try:
+            if time.time() - os.path.getmtime(marker) < a.max_age * 86400:
+                print(f"Drive backup worked in the last {a.max_age:g} days (drive-backup check to test again).")
+                return
+        except OSError:
+            pass
+    ready(a.argv)
+    print(f"Folder: gdrive:{folder()} (encrypted), keys from Bitwarden project {project()!r}")
+    missing = [k for k in (PW, SALT, TOKEN) if not os.environ.get(k)]
+    for k in SECRET_KEYS:
+        state = "ok     " if os.environ.get(k) else ("MISSING" if k in missing else "unset  ")
+        print(f"  {state} {k}" + ("" if k in (PW, SALT, TOKEN) else " (optional)"))
+    if missing:
+        die("settings missing from Bitwarden: run `drive-backup setup` on your own computer")
+
+    def step(what, r, fix):
+        if r.returncode:
+            err = (r.stderr or "").strip().splitlines()[-15:]
+            print("\n".join("  rclone: " + ln for ln in err if ln.strip()))
+            die(f"{what} failed. {fix}")
+        print("  ok")
+    # Three rclone calls in all: Drive is slow per call (each also refreshes the sign-in).
+    print("Drive sign-in and backup folder...")
+    step("Drive sign-in or folder", rclone("mkdir", remote(), capture=True),
+         "If it's the sign-in (invalid_grant, token expired or revoked): run `drive-backup signin`.")
+    print("Encrypted write and read back...")
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    step("encrypted write", rclone("rcat", remote(PROBE), stdin=stamp + "\n", capture=True), "")
+    r = rclone("cat", remote(PROBE), capture=True)
+    if r.returncode == 0 and r.stdout.strip() != stamp:
+        r = subprocess.CompletedProcess(r.args, 1, r.stdout, "read back a different value")
+    step("read back", r, "Wrong password or salt for this folder?")
+    os.makedirs(cache_dir(), exist_ok=True)
+    with open(marker, "w") as f:
+        f.write(f"gdrive:{folder()}\n")
+    print("Drive backup works.")
+
+
+def cmd_rclone(a):
+    ready(a.argv)
+    need("rclone", "install it")
+    os.execvpe("rclone", ["rclone", *a.args], ENV)
+
+
+# ------------------------------------------------- sign-in and Bitwarden setup
+
+def parse_authorize(out):
+    """The token JSON from `rclone authorize` output.
+
+    Older rclone prints the token JSON between `--->` and `<---End paste`.
+    Newer rclone (1.6x+, incl. 1.71) prints a base64 blob there that decodes
+    to {"token": "<token JSON>"}. Accept both.
+    """
+    m = re.search(r"--->\s*(.*?)\s*<---", out, re.S)
+    if not m:
+        return None
+    blob = m.group(1).strip()
+    if not blob.startswith("{"):
+        try:
+            blob = base64.urlsafe_b64decode(blob + "=" * (-len(blob) % 4)).decode()
+        except ValueError:
+            return None
+    try:
+        data = json.loads(blob)
+    except ValueError:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("token"), str):
+        try:
+            data = json.loads(data["token"])
+        except ValueError:
+            return None
+    if not isinstance(data, dict) or "access_token" not in data:
+        return None
+    return json.dumps(data, separators=(",", ":"))
+
+
+def drive_token(client_id=None, client_secret=None):
+    """Sign in to Google Drive in a browser; returns the token JSON."""
+    need("rclone", "install it")
+    if not sys.stdin.isatty():
+        die("signing in opens a browser: run this in a terminal on your own computer")
+    opts = {"scope": "drive.file"}
+    if client_id and client_secret:
+        opts.update(client_id=client_id, client_secret=client_secret)
+    blob = base64.urlsafe_b64encode(json.dumps(opts).encode()).decode().rstrip("=")
+    print("\nOpening a browser to sign in to Google Drive (access only to files drive-backup creates)...")
+    # stderr (the sign-in link) goes to the terminal; the token comes on stdout.
+    r = subprocess.run(["rclone", "authorize", "drive", blob], stdout=subprocess.PIPE, text=True)
+    token = None if r.returncode else parse_authorize(r.stdout)
+    if not token:
+        die("the sign-in didn't return a token; nothing changed in Bitwarden. Run the command again.")
+    return token
+
+
+def kit(*args, stdin=None, capture=False):
+    need("bws-kit", "install it (https://github.com/philng/bws-kit#install)")
+    r = subprocess.run(["bws-kit", *args], input=stdin, text=True, capture_output=capture)
+    if r.returncode:
+        die(f"bws-kit {args[0]} failed" + (f": {r.stderr.strip()}" if capture else ""))
+    return r.stdout if capture else ""
+
+
+def kit_keys(proj):
+    r = subprocess.run(["bws-kit", "keys", "-p", proj], capture_output=True, text=True)
+    if r.returncode:
+        die(f"can't read Bitwarden project {proj!r}: {r.stderr.strip()}")
+    return set(r.stdout.split())
+
+
+def kit_value(key, proj):
+    r = subprocess.run(["bws-kit", "get", "-n", "-p", proj, key], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def put(key, value, proj):
+    kit("put", "-p", proj, key, "--stdin", "--note", NOTES[key], stdin=value)
+
+
+def forget_check():
+    try:
+        os.remove(check_marker())
+    except OSError:
+        pass
+
+
+def cmd_setup(a):
+    need("bws-kit", "install it (https://github.com/philng/bws-kit#install)")
+    proj = project()
+    kit("project", proj, capture=True)  # creates it if missing
+    have = kit_keys(proj)
+    for key in (PW, SALT):
+        kit("ensure", "-p", proj, key, "--generate", "strong", "--note", NOTES[key])
+    if TOKEN in have:
+        print(f"{TOKEN}: exists")
+    else:
+        put(TOKEN, drive_token(kit_value(CID, proj), kit_value(CSECRET, proj)), proj)
+    if not a.no_check:
+        subprocess.run([sys.executable, os.path.realpath(__file__), "check"])
+    offer_escrow(proj)
+
+
+def recovery_config():
+    return os.path.join(HERE, "recovery-keys.json")
+
+
+def offer_escrow(proj):
+    """Offer to copy the encryption keys into the personal vault, unless that's already current."""
+    cfg = recovery_config()
+    if subprocess.run(["bws-kit", "vault-sync", "-p", proj, cfg, "--is-current"],
+                      capture_output=True).returncode == 0:
+        return
+    print(f"\nThe encryption keys ({PW}, {SALT}) are not yet copied to your personal Bitwarden vault. "
+          "Without them you can't read the backups if the Secrets Manager project is ever lost.")
+    if not sys.stdin.isatty():
+        print(f"Run: bws-kit vault-sync -p {proj} {cfg}")
+        return
+    if input("Copy them now? [Y/n] ").strip().lower() in ("", "y", "yes"):
+        if subprocess.run(["bws-kit", "vault-sync", "-p", proj, cfg]).returncode:
+            print(f"Didn't finish. Secrets Manager is unaffected; rerun: bws-kit vault-sync -p {proj} {cfg}")
+
+
+def cmd_signin(a):
+    proj = project()
+    token = drive_token(kit_value(CID, proj), kit_value(CSECRET, proj))
+    put(TOKEN, token, proj)
+    forget_check()
+    print(f"\n{TOKEN} replaced. Next: drive-backup check")
+
+
+def looks_like_client_id(v):
+    return v.endswith(".apps.googleusercontent.com")
+
+
+def cmd_client(a):
+    proj = project()
+    if not sys.stdin.isatty():
+        die("run this in a terminal: it asks for the client ID and secret and opens a browser")
+    print("Paste the values from Google Cloud console > Google Auth Platform > Clients (Desktop app).")
+    cid = input("Client ID: ").strip()
+    if not looks_like_client_id(cid):
+        die("that doesn't look like a client ID (it ends in .apps.googleusercontent.com). Nothing changed.")
+    secret = getpass.getpass("Client secret (not shown): ").strip()
+    if not secret:
+        die("no secret given. Nothing changed.")
+    # Sign in first, so a cancelled sign-in leaves Bitwarden exactly as it was.
+    token = drive_token(cid, secret)
+    for key, value in ((CID, cid), (CSECRET, secret), (TOKEN, token)):
+        put(key, value, proj)
+    forget_check()
+    print("\nNext: drive-backup check")
+
+
+def cmd_adopt(a):
+    """Copy existing keys and sign-in from another project (never overwrites)."""
+    proj = project()
+    kit("project", proj, capture=True)
+    have = kit_keys(proj)
+    src = kit_keys(a.source)
+    mapping = {PW: a.password_key, SALT: a.salt_key, TOKEN: TOKEN, CID: CID, CSECRET: CSECRET}
+    for dst, srckey in mapping.items():
+        if dst in have:
+            print(f"{dst}: exists, left alone")
+        elif srckey in src:
+            put(dst, kit_value(srckey, a.source), proj)
+            print(f"{dst}: copied from {a.source}/{srckey}")
+        elif dst in (PW, SALT, TOKEN):
+            print(f"{dst}: not in {a.source} either (drive-backup setup creates it)")
+    forget_check()
+
+
+# ----------------------------------------------------------------------- main
+
+def parser():
+    ap = argparse.ArgumentParser(prog="drive-backup", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--version", action="version", version=f"drive-backup {VERSION}")
+    sub = ap.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("check", help="sign-in, folder and an encrypted round trip")
+    p.add_argument("--max-age", type=float, metavar="DAYS", help="skip if it passed within DAYS days")
+    p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("put", help="upload a file")
+    p.add_argument("file")
+    p.add_argument("name", nargs="?")
+    p.set_defaults(fn=cmd_put)
+    p = sub.add_parser("get", help="download and decrypt a file")
+    p.add_argument("name")
+    p.add_argument("file")
+    p.set_defaults(fn=cmd_get)
+    p = sub.add_parser("ls", help="list backups")
+    p.add_argument("path", nargs="?")
+    p.add_argument("--dirs", action="store_true", help="include folders")
+    p.set_defaults(fn=cmd_ls)
+    p = sub.add_parser("cp", help="copy on Drive's side")
+    p.add_argument("src")
+    p.add_argument("dst")
+    p.set_defaults(fn=cmd_cp)
+    p = sub.add_parser("rm", help="delete one file")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_rm)
+    p = sub.add_parser("move-from", help="move backups from an old Drive folder")
+    p.add_argument("old")
+    p.set_defaults(fn=cmd_move_from)
+    p = sub.add_parser("setup", help="create what's missing in Bitwarden (keys, Drive sign-in)")
+    p.add_argument("--no-check", action="store_true")
+    p.set_defaults(fn=cmd_setup)
+    sub.add_parser("signin", help="sign in to Drive again").set_defaults(fn=cmd_signin)
+    sub.add_parser("client", help="use your own Google OAuth client").set_defaults(fn=cmd_client)
+    p = sub.add_parser("adopt", help="copy an existing sign-in and keys from another project")
+    p.add_argument("--from", dest="source", required=True, metavar="PROJECT")
+    p.add_argument("--password-key", default=PW, help=f"its password secret (default {PW})")
+    p.add_argument("--salt-key", default=SALT, help=f"its salt secret (default {SALT})")
+    p.set_defaults(fn=cmd_adopt)
+    p = sub.add_parser("rclone", help="run rclone with the remote set up as backup:")
+    p.add_argument("args", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_rclone)
+    return ap
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    a = parser().parse_args(argv)
+    a.argv = argv
+    try:
+        a.fn(a)
+    except KeyboardInterrupt:
+        die("stopped", 130)
+
+
+if __name__ == "__main__":
+    main()
